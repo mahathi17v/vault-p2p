@@ -1,0 +1,18 @@
+{
+  "name": "vault-p2p-backend",
+  "version": "1.0.0",
+  "description": "Signaling server for VaultP2P - multi-receiver P2P file broadcast",
+  "main": "server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.19.2",
+    "nanoid": "^3.3.7",
+    "socket.io": "^4.7.5",
+    "socket.io-client": "^4.8.3"
+  }
+}
