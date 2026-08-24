@@ -46,25 +46,50 @@ const PORT = process.env.PORT || 8080;
 // rooms[roomId] = { senderSocketId, fileMeta, receivers: { [receiverId]: { socketId, name, joinedAt } } }
 const rooms = new Map();
 
-// ---- lightweight sliding-window rate limiter per IP ----
+// ---- sliding-window rate limiting per IP ----
+// Two SEPARATE limiters, because they guard against two different things:
+//
+// 1. CONNECTION FLOOD limiter - generous, just anti-abuse. A broadcast
+//    room is explicitly designed to hold 20+ simultaneous receivers, and
+//    in practice many of those receivers legitimately share one public
+//    IP (office/campus NAT, a classroom demo, etc). A low per-IP cap here
+//    would reject real receivers of a real broadcast - that's the bug a
+//    naive single "N requests per IP" limiter has. So this one is sized
+//    well above realistic room sizes and only exists to blunt outright
+//    connection floods.
+// 2. SESSION ENUMERATION limiter - the one that actually maps to "API
+//    rate limiting to mitigate session enumeration risks": it counts
+//    *failed* join-room attempts (wrong/guessed roomId) per IP, since
+//    that's the actual signal of someone brute-forcing session tokens.
+//    A legitimate receiver never fails a join, so this stays tight
+//    without touching real traffic.
 const RATE_LIMIT_WINDOW_MS = 2 * 60 * 1000;
-const RATE_LIMIT_MAX =
-  process.env.NODE_ENV === "production" ? 50 : 20;
-const hits = new Map(); // ip -> [timestamps]
+const CONNECTION_LIMIT_MAX =
+  process.env.NODE_ENV === "production" ? 300 : 200;
+const ENUMERATION_LIMIT_MAX = 8; // failed join-room attempts per IP per window
 
-function isRateLimited(ip) {
+const connectionHits = new Map(); // ip -> [timestamps]
+const enumerationHits = new Map(); // ip -> [timestamps]
+
+function slidingWindowHit(map, key, max) {
   const now = Date.now();
-  const arr = (hits.get(ip) || []).filter(
-    (t) => now - t < RATE_LIMIT_WINDOW_MS
-  );
+  const arr = (map.get(key) || []).filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
   arr.push(now);
-  hits.set(ip, arr);
-  return arr.length > RATE_LIMIT_MAX;
+  map.set(key, arr);
+  return arr.length > max;
+}
+
+function isConnectionRateLimited(ip) {
+  return slidingWindowHit(connectionHits, ip, CONNECTION_LIMIT_MAX);
+}
+
+function isEnumerationRateLimited(ip) {
+  return slidingWindowHit(enumerationHits, ip, ENUMERATION_LIMIT_MAX);
 }
 
 io.use((socket, next) => {
   const ip = socket.handshake.address;
-  if (isRateLimited(ip)) {
+  if (isConnectionRateLimited(ip)) {
     return next(new Error("rate_limited"));
   }
   next();
@@ -114,7 +139,17 @@ io.on("connection", (socket) => {
   // --- Receiver joins an existing room ---
   socket.on("join-room", ({ roomId, name }, cb) => {
     const room = rooms.get(roomId);
-    if (!room) return cb({ error: "room_not_found" });
+    if (!room) {
+      // Every failed lookup is a potential session-ID guess. Track it
+      // against the enumeration limiter (separate from the connection
+      // limiter above) so repeated guessing from one IP gets shut down
+      // without penalizing legitimate receivers joining a real room.
+      const ip = socket.handshake.address;
+      if (isEnumerationRateLimited(ip)) {
+        return cb({ error: "rate_limited" });
+      }
+      return cb({ error: "room_not_found" });
+    }
 
     const receiverId = nanoid(8);
     room.receivers[receiverId] = {

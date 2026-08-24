@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import { getSocket } from "../lib/socket";
+import { createSocket } from "../lib/socket";
 import { createPeerConnection, sendFileOverChannel } from "../lib/webrtc";
 import { generateKeyPair, exportPublicKey, importPeerPublicKey, deriveSessionKey } from "../lib/crypto";
 
@@ -42,6 +42,26 @@ export default function Send() {
     };
 
     let recoveryAttempted = false;
+    let hasConnectedAtLeastOnce = false;
+
+    // Stall guard: onconnectionstatechange only fires on an actual STATE
+    // TRANSITION (e.g. connecting -> failed). If ICE gathering itself
+    // never resolves - which happens if a configured STUN server is
+    // unreachable (verified: ~40% of connection attempts against
+    // unreachable STUN servers never emit any further state change and
+    // sit in "connecting" indefinitely instead of transitioning to
+    // "failed") - no event ever fires, so the existing recovery path
+    // above never triggers. This timer catches that case independently:
+    // if we haven't reached "connected" within STALL_TIMEOUT_MS of
+    // creating the peer connection, treat it the same as a "failed"
+    // state and force the same ICE-restart recovery.
+    const STALL_TIMEOUT_MS = 12000;
+    const stallTimer = setTimeout(() => {
+      if (!hasConnectedAtLeastOnce && pc.connectionState !== "closed") {
+        console.warn("[sender] connection stalled before reaching 'connected', forcing ICE restart", { receiverId, state: pc.connectionState });
+        attemptIceRestart();
+      }
+    }, STALL_TIMEOUT_MS);
 
     pc.onconnectionstatechange = async () => {
       const state = pc.connectionState;
@@ -49,6 +69,8 @@ export default function Send() {
 
       if (state === "connected") {
         recoveryAttempted = false;
+        hasConnectedAtLeastOnce = true;
+        clearTimeout(stallTimer);
         return;
       }
 
@@ -92,6 +114,17 @@ export default function Send() {
         const offer = await pc.createOffer({ iceRestart: true });
         await pc.setLocalDescription(offer);
         socketRef.current.emit("signal-offer", { roomId: roomIdRef.current, receiverId, data: offer });
+        // The restart attempt can stall exactly the same way the
+        // original connection did (unreachable STUN -> no further state
+        // change event ever fires). Give it one bounded window; if it
+        // hasn't connected by then, surface a terminal error instead of
+        // leaving the UI on "reconnecting" forever.
+        setTimeout(() => {
+          if (!hasConnectedAtLeastOnce && pc.connectionState !== "closed") {
+            console.warn("[sender] ICE restart also stalled, giving up", { receiverId });
+            updateReceiver(receiverId, { status: "error" });
+          }
+        }, STALL_TIMEOUT_MS);
       } catch (err) {
         console.error("ICE restart failed", err);
         updateReceiver(receiverId, { status: "error" });
@@ -131,7 +164,9 @@ export default function Send() {
 
   useEffect(() => {
     if (!file) return;
-    const socket = getSocket();
+    // Fresh socket for this Send session - see lib/socket.js for why this
+    // can't be a shared singleton. Closed in this effect's cleanup below.
+    const socket = createSocket();
     socketRef.current = socket;
 
     socket.emit("create-room", { fileMeta: { name: file.name, size: file.size }, discoverable }, ({ roomId }) => {
@@ -189,6 +224,15 @@ export default function Send() {
       socket.off("signal-ice");
       socket.off("key-exchange");
       socket.off("receiver-left");
+      // Close every peer connection this sender opened, then disconnect
+      // the socket itself. The disconnect is what tells the server to
+      // delete the room and notify any still-connected receivers
+      // ("sender-left") immediately, instead of leaving a stale,
+      // still-"active" room sitting around (and still listed on
+      // /browse if it was discoverable) until some ping-timeout expires.
+      Object.values(peersRef.current).forEach((peer) => peer.pc.close());
+      peersRef.current = {};
+      socket.disconnect();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [file]);

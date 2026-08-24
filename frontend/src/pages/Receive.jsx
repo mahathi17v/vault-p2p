@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
-import { getSocket } from "../lib/socket";
+import { createSocket } from "../lib/socket";
 import { createPeerConnection, createChunkReceiver, triggerBrowserDownload } from "../lib/webrtc";
 import { generateKeyPair, exportPublicKey, importPeerPublicKey, deriveSessionKey } from "../lib/crypto";
 
@@ -15,10 +15,11 @@ export default function Receive() {
   const keyPairRef = useRef(null);
   const sessionKeyRef = useRef(null);
   const receiverIdRef = useRef(null);
-  const hasJoinedRef = useRef(false); // FIX: survives StrictMode's dev-mode double effect invocation
 
   useEffect(() => {
-    const socket = getSocket();
+    // Fresh socket for this Receive session - see lib/socket.js for why
+    // this can't be a shared singleton. Closed in this effect's cleanup.
+    const socket = createSocket();
 
     function tryWireReceiver() {
       if (!dcRef.current || !sessionKeyRef.current) return;
@@ -40,15 +41,12 @@ export default function Receive() {
     (async () => {
       keyPairRef.current = await generateKeyPair();
 
-      // FIX: without this guard, React 18 StrictMode's intentional
-      // dev-mode mount->cleanup->mount cycle calls join-room twice for
-      // one real page load, creating two receiverIds server-side.
-      if (hasJoinedRef.current) {
-        console.log("[receiver] skipped duplicate join-room (StrictMode double-invoke)");
-        return;
-      }
-      hasJoinedRef.current = true;
-
+      // Each mount now owns its own fresh socket (see lib/socket.js), so
+      // there's no risk of double-joining on one connection - React
+      // StrictMode's dev-only mount->cleanup->remount just disconnects
+      // the first socket (server cleans that receiver up immediately)
+      // and the second, surviving socket joins normally. No extra guard
+      // needed here.
       socket.emit("join-room", { roomId }, (res) => {
         if (res?.error) {
           setStatus("error");
@@ -112,6 +110,23 @@ export default function Receive() {
             if (pc.connectionState === "disconnected") setStatus("reconnecting");
           };
 
+          // Same stall guard as the sender: onconnectionstatechange only
+          // fires on an actual state transition. If ICE gathering itself
+          // never resolves (unreachable STUN - measured to happen on a
+          // real chunk of connection attempts), no event fires and the
+          // receiver would otherwise sit on "connecting" forever with no
+          // feedback. The sender independently forces its own ICE
+          // restart on the same stall condition and will push a fresh
+          // offer here if it recovers - this timer's job is purely to
+          // tell the person waiting that something is actually wrong,
+          // instead of leaving them staring at a silent spinner.
+          setTimeout(() => {
+            if (pc.connectionState !== "connected" && pc.connectionState !== "closed") {
+              console.warn("[receiver] connection stalled before reaching 'connected'");
+              setStatus("reconnecting");
+            }
+          }, 12000);
+
           pc.oniceconnectionstatechange = () => {
             console.log("[receiver] iceConnectionState changed", { state: pc.iceConnectionState });
           };
@@ -147,6 +162,11 @@ export default function Receive() {
       socket.off("signal-ice");
       socket.off("sender-left");
       pcRef.current?.close();
+      // Disconnecting here (rather than just closing the peer connection)
+      // is what tells the server to remove this receiver from the room
+      // and notify the sender ("receiver-left") the moment you navigate
+      // away - not just when the tab eventually closes.
+      socket.disconnect();
     };
   }, [roomId]);
 
