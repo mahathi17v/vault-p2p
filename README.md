@@ -1,150 +1,759 @@
-<<<<<<< HEAD
-# VaultP2P — one file, many peers
+# VaultP2P
 
-VaultP2P is a browser-based P2P file **broadcast** tool. One sender shares a
-link or QR code; any number of receivers can open it and each gets their
-own direct, end-to-end encrypted WebRTC connection to the sender. Every
-transfer runs independently — a slow or dropped receiver never affects
-anyone else's download — and the sender sees a live per-receiver progress
-dashboard.
+### Encrypted One-to-Many Peer-to-Peer File Sharing
 
-## Why this isn't a 1:1 clone
+VaultP2P is a browser-based **peer-to-peer file transfer platform** that allows one sender to distribute a file directly to multiple receivers using **WebRTC DataChannels**.
 
-Most browser P2P file-sharing demos (this one included, before I changed
-it) model a single **session**: one sender, one receiver, one
-`RTCPeerConnection`. VaultP2P instead models a **room**: one sender, N
-receivers, N independent peer connections and N independent encryption
-sessions, all coordinated through one signaling room. That forces a
-different set of problems to solve:
+Instead of uploading a file to a central server and having receivers download it from there, VaultP2P establishes an independent WebRTC connection between the sender and each receiver.
 
-- **Connection fan-out**: the sender opens a new `RTCPeerConnection` +
-  `RTCDataChannel` per receiver as they join, not once at session start.
-- **Per-peer encryption**: each receiver gets its own ECDH key exchange
-  and derived AES-GCM session key, so no two receivers share a key.
-- **Independent flow control**: each data channel is throttled off its
-  own `bufferedAmount`, so one slow peer can't stall the others.
-- **Aggregated UI state**: the sender's dashboard reconciles N
-  simultaneous connection/transfer states into one live view.
-- **Partial failure handling**: a receiver disconnecting mid-transfer
-  tears down only its own peer connection and is removed from the
-  dashboard; the room and other transfers keep running.
+The signaling server coordinates the connection — **the actual file bytes never pass through the server.**
 
-## Architecture
+> **One sender. Multiple peers. Direct encrypted transfers.**
 
+---
+
+## ✨ Features
+
+### 🔐 End-to-End Encrypted Transfers
+
+Every receiver gets an independent cryptographic session.
+
+* ECDH P-256 key exchange
+* AES-256-GCM encryption
+* Unique ECDH key pair per peer connection
+* Random 96-bit IV generated for every encrypted chunk
+* Private keys remain inside the participating browsers
+* The signaling server receives public keys and WebRTC signaling data, not file contents
+
+Receivers do not share a single encryption key.
+
+---
+
+### ⚡ Direct WebRTC File Transfer
+
+Files are transferred directly between browsers using:
+
+* `RTCPeerConnection`
+* `RTCDataChannel`
+* WebRTC ICE negotiation
+* Browser-native Web Crypto APIs
+
+The Node.js backend acts as a **signaling server**, not a file relay.
+
+```text
+                 Signaling only
+              SDP / ICE / Public Keys
+                       │
+                       ▼
+              ┌─────────────────┐
+              │  Node.js Server │
+              │    Socket.IO    │
+              └────────┬────────┘
+                       │
+             ┌─────────┴─────────┐
+             │                   │
+          Signaling           Signaling
+             │                   │
+             ▼                   ▼
+        ┌─────────┐        ┌──────────┐
+        │ Sender  │◄══════►│ Receiver │
+        │ Browser │ WebRTC │ Browser  │
+        └─────────┘        └──────────┘
+             ╲
+              ╲══════════════► Receiver 2
+               ╲              Browser
+                ╲
+                 ╲══════════► Receiver N
+                                Browser
 ```
-        ┌─────────────┐   signaling only (SDP / ICE / pubkeys)
-        │  Signaling   │◄───────────────┬──────────────┐
-        │  Server      │                │              │
-        │ (Socket.IO)  │                │              │
-        └─────────────┘                │              │
-                                    ┌───▼───┐      ┌────▼────┐
-                                    │Sender │      │Receiver │
-                                    │(React)│◄────►│ (React) │  x N
-                                    └───────┘ WebRTC└─────────┘
-                                          DataChannel, AES-GCM encrypted
+
+The actual file bytes travel over the WebRTC DataChannel.
+
+---
+
+## 👥 One-to-Many Broadcasting
+
+VaultP2P is designed around a **broadcast room** rather than a traditional one-to-one transfer.
+
+A single sender can create a session and allow multiple receivers to join.
+
+Each receiver gets:
+
+* Its own `RTCPeerConnection`
+* Its own `RTCDataChannel`
+* Its own ECDH key exchange
+* Its own AES-256-GCM session key
+* Its own transfer state
+* Its own progress indicator
+
+Conceptually:
+
+```text
+                       Sender
+                         │
+          ┌──────────────┼──────────────┐
+          │              │              │
+          ▼              ▼              ▼
+      Receiver A     Receiver B     Receiver C
+      Connection 1   Connection 2   Connection 3
+      Key A          Key B          Key C
 ```
 
-The server only ever sees SDP offers/answers, ICE candidates, and ECDH
-**public** keys — never file bytes or private keys.
+A slow receiver is isolated from the other peer connections.
 
-### Stack
+---
 
-- **Frontend**: React 18 + Vite, React Router, `socket.io-client`, native
-  `RTCPeerConnection` / `RTCDataChannel`, Web Crypto API (ECDH P-256 +
-  AES-256-GCM), `qrcode.react`
-- **Backend (signaling only)**: Node.js, Express, `socket.io`, an
-  in-memory room store, a simple per-IP sliding-window rate limiter
+## 📡 Signaling Architecture
 
-### Security & resilience details
+The backend uses **Node.js + Express + Socket.IO** to coordinate WebRTC setup.
 
-- **SHA-256 session tokens**: room IDs are not raw random bytes - they're
-  generated by hashing 32 bytes of CSPRNG output with SHA-256
-  (`generateSessionToken()` in `backend/server.js`), then truncated to a
-  URL-friendly length.
-- **Connection state recovery**: each peer connection watches
-  `connectionState`. A `disconnected` state gets a grace period (brief
-  drops often self-heal); a `failed` state or a `disconnected` state that
-  doesn't recover triggers an ICE restart (`createOffer({ iceRestart: true })`)
-  on the *same* `RTCPeerConnection` and data channel, so an in-progress
-  transfer and its session key survive the reconnect instead of starting
-  over. See `attemptIceRestart` in `Send.jsx` and the renegotiation branch
-  of the `signal-offer` handler in `Receive.jsx`.
-- **Discoverable sessions ("automated peer discovery")**: a sender can
-  opt in when creating a session (a checkbox on the send page) to have
-  it listed at `GET /api/sessions`. The `/browse` page polls that
-  endpoint and lets a receiver join without ever seeing a link or QR
-  code. Be precise about what this is if you talk about it: it's
-  **server-assisted discovery of sessions** via a shared list on the
-  signaling server, not decentralized network discovery of peers (no
-  mDNS, no LAN broadcast, no peer-to-peer gossip). A session the sender
-  didn't mark discoverable is invisible here and still needs the direct
-  link.
-- **ICE candidate pre-gathering**: `RTCPeerConnection` is created with
-  `iceCandidatePoolSize: 4`, so candidate gathering starts immediately
-  instead of waiting for the offer/answer exchange. Combined with the
-  key-exchange round trip that already happens before the offer is
-  sent, candidates are frequently ready by the time they're needed,
-  which is a real (if modest) handshake optimization - not just default
-  behavior with a label on it.
-- **Real throughput display, not an estimate**: each receiver row shows a
-  live MB/s figure computed from actual bytes sent and elapsed time
-  (`Send.jsx`), so if you want a performance number for a resume or a
-  demo, measure it directly here rather than guessing. There is currently
-  no built-in comparison against a server-relay baseline - if you want a
-  "P2P is N% faster than upload-then-download" claim, that comparison
-  needs to be built and run separately, with both paths measured the same
-  way, before it goes anywhere it can be checked.
+The signaling server handles:
 
-## Local setup
+* Room creation
+* Receiver registration
+* SDP offer/answer exchange
+* ICE candidate exchange
+* ECDH public-key exchange
+* Receiver join/leave events
+* Session discovery
+* Rate limiting
 
-### 1. Signaling server
+The server does **not** receive the actual file data.
+
+### Data handled by the signaling server
+
+```text
+✓ SDP offers
+✓ SDP answers
+✓ ICE candidates
+✓ ECDH public keys
+✓ Room/session metadata
+✓ Receiver connection state
+```
+
+### Data NOT handled by the signaling server
+
+```text
+✗ File bytes
+✗ Plaintext file contents
+✗ Private ECDH keys
+✗ Decrypted chunks
+```
+
+---
+
+## 🔑 Cryptographic Design
+
+VaultP2P uses the browser's **Web Crypto API**.
+
+### Key Exchange
+
+Each peer generates an ephemeral P-256 ECDH key pair.
+
+```text
+Sender Private Key ───────┐
+                          │
+                          ├── ECDH ──► Shared AES-256 Key
+                          │
+Receiver Public Key ──────┘
+```
+
+The receiver performs the same derivation using its private key and the sender's public key.
+
+Both sides independently derive the same AES-256 session key without transmitting that secret through the server.
+
+### Chunk Encryption
+
+Files are divided into 16 KB chunks.
+
+Each chunk is encrypted independently:
+
+```text
+File
+ │
+ ├── Chunk 1 ──► AES-256-GCM + random IV ──► Ciphertext
+ ├── Chunk 2 ──► AES-256-GCM + random IV ──► Ciphertext
+ ├── Chunk 3 ──► AES-256-GCM + random IV ──► Ciphertext
+ └── ...
+```
+
+A random 12-byte IV is generated for each encrypted chunk.
+
+AES-GCM provides authenticated encryption, meaning modified ciphertext should fail authentication rather than silently decrypt to corrupted plaintext.
+
+---
+
+## 🌐 WebRTC Connection Management
+
+Each receiver gets an independent WebRTC connection.
+
+VaultP2P uses Google's public STUN infrastructure:
+
+```text
+stun:stun.l.google.com:19302
+stun:stun1.l.google.com:19302
+```
+
+The application also uses ICE candidate pre-gathering.
+
+```text
+iceCandidatePoolSize: 4
+```
+
+This allows ICE candidate gathering to begin when the peer connection is created.
+
+### Connection Recovery
+
+The application monitors WebRTC connection states including:
+
+* `connected`
+* `disconnected`
+* `failed`
+* `closed`
+
+Temporary connection failures can trigger an ICE restart using:
+
+```js
+createOffer({ iceRestart: true })
+```
+
+A connection-stall timeout also prevents the interface from remaining indefinitely in a connecting state when ICE negotiation does not progress.
+
+---
+
+## 🚦 DataChannel Flow Control
+
+Large files should not be pushed into a WebRTC DataChannel without considering browser buffering.
+
+VaultP2P uses `RTCDataChannel.bufferedAmount` to implement backpressure.
+
+The sender pauses when the buffered amount becomes too large and resumes when the buffer drains.
+
+```text
+Read chunk
+    │
+    ▼
+ Encrypt
+    │
+    ▼
+Check bufferedAmount
+    │
+    ├── Buffer high ──► Wait
+    │
+    └── Buffer available
+             │
+             ▼
+        Send chunk
+             │
+             ▼
+        Next chunk
+```
+
+This prevents uncontrolled buffering when a receiver has a slower connection.
+
+---
+
+## 🔎 Discoverable Sessions
+
+VaultP2P supports optional session discovery.
+
+When creating a session, the sender can choose to make it **discoverable**.
+
+Discoverable sessions appear on:
+
+```text
+/browse
+```
+
+The frontend retrieves active discoverable broadcasts through:
+
+```text
+GET /api/sessions
+```
+
+This is **server-assisted session discovery**, not decentralized peer discovery.
+
+A sender that does not enable discovery can still share the session using its generated link or QR code.
+
+---
+
+## 🛡️ Session Security and Abuse Protection
+
+Session identifiers are generated using cryptographically secure random data.
+
+The backend uses cryptographic randomness when creating room/session identifiers.
+
+The application also uses rate limiting for:
+
+### Connection Flooding
+
+Protects the signaling server against excessive connection attempts while allowing legitimate broadcast rooms to support multiple receivers.
+
+### Session Enumeration
+
+Invalid session lookups are rate limited separately.
+
+This makes automated guessing of active session identifiers more difficult.
+
+---
+
+## 🧹 Connection Cleanup
+
+The signaling server maintains an in-memory room registry.
+
+When a receiver disconnects:
+
+```text
+Receiver disconnects
+       │
+       ▼
+Receiver removed from room
+       │
+       ▼
+Sender dashboard updated
+```
+
+When the sender disconnects:
+
+```text
+Sender disconnects
+       │
+       ▼
+Room removed
+       │
+       ▼
+Receivers notified
+```
+
+The frontend also cleans up its Socket.IO and WebRTC connections when leaving a session.
+
+---
+
+## 📊 Sender Dashboard
+
+The sender receives independent status information for each connected receiver.
+
+A receiver can move through states such as:
+
+```text
+connecting
+    ↓
+transferring
+    ↓
+done
+```
+
+or:
+
+```text
+connecting
+    ↓
+reconnecting
+    ↓
+done / error
+```
+
+The sender can monitor per-receiver transfer progress and approximate transfer throughput.
+
+---
+
+# 🧰 Tech Stack
+
+## Frontend
+
+* React 18
+* Vite
+* React Router
+* Tailwind CSS
+* Socket.IO Client
+* WebRTC
+* Web Crypto API
+* QRCode React
+
+## Backend
+
+* Node.js
+* Express
+* Socket.IO
+* CORS
+* Nanoid
+* Node.js Crypto API
+
+## Protocols & APIs
+
+* WebRTC
+* RTCDataChannel
+* ICE
+* STUN
+* ECDH P-256
+* AES-256-GCM
+* SHA-256
+* Web Crypto API
+
+---
+
+# 📁 Project Structure
+
+```text
+vault-p2p/
+│
+├── backend/
+│   ├── package.json
+│   ├── package-lock.json
+│   └── server.js
+│
+├── frontend/
+│   ├── src/
+│   │   ├── lib/
+│   │   │   ├── crypto.js
+│   │   │   ├── socket.js
+│   │   │   └── webrtc.js
+│   │   │
+│   │   ├── pages/
+│   │   │   ├── Browse.jsx
+│   │   │   ├── Home.jsx
+│   │   │   ├── Receive.jsx
+│   │   │   └── Send.jsx
+│   │   │
+│   │   ├── App.jsx
+│   │   ├── main.jsx
+│   │   └── styles.css
+│   │
+│   ├── .env.example
+│   ├── index.html
+│   ├── package.json
+│   ├── postcss.config.js
+│   ├── tailwind.config.js
+│   └── vite.config.js
+│
+├── .gitignore
+└── README.md
+```
+
+---
+
+# 🚀 Getting Started
+
+## Prerequisites
+
+Install:
+
+* Node.js 18+
+* npm
+* A modern browser with WebRTC and Web Crypto support
+
+Chrome, Edge, and Firefox are recommended.
+
+---
+
+## 1. Clone the Repository
+
+```bash
+git clone https://github.com/mahathi17v/vault-p2p.git
+cd vault-p2p
+```
+
+---
+
+## 2. Start the Signaling Server
+
+Open a terminal:
 
 ```bash
 cd backend
 npm install
 npm start
-# listening on http://localhost:8080
 ```
 
-### 2. Frontend
+The signaling server runs on:
+
+```text
+http://localhost:8080
+```
+
+Health check:
+
+```text
+http://localhost:8080/health
+```
+
+---
+
+## 3. Configure the Frontend
+
+Open another terminal:
 
 ```bash
 cd frontend
 npm install
-cp .env.example .env   # point VITE_SIGNALING_URL at your backend if not localhost
-npm run dev
-# app on http://localhost:5173
 ```
 
-Open the app, drag in a file, and share the generated link/QR from a
-second browser tab (or a second device on the same network) to test a
-transfer. Open it from a third tab to see the multi-receiver dashboard
-in action.
+Create a `.env` file from `.env.example`.
 
-## Notes / next steps
+### Windows PowerShell
 
-- STUN-only NAT traversal is configured (Google's public STUN servers).
-  Some strict NATs/symmetric NATs will fail to connect without a TURN
-  relay fallback — a natural next feature, and connection state recovery
-  (above) won't help if no direct path exists at all.
-- Connection state recovery handles a dropped/renegotiated connection; it
-  does not yet resume a transfer from a byte offset if the whole tab
-  reloads. A chunk manifest + offset would allow picking up a fully
-  restarted session, not just a network blip.
-- The rate limiter and room store are in-memory and single-process —
-  fine for a demo, not for horizontal scaling.
-=======
-# VaultP2P – Encrypted Peer-to-Peer File Transfer Platform
+```powershell
+Copy-Item .env.example .env
+```
 
-VaultP2P is a high-speed, browser-based peer-to-peer file transfer application designed for secure data transfer directly between clients without intermediate server storage.
+The default configuration is:
 
-## Key Features
-* **Direct P2P Data Streaming:** Utilizes WebRTC DataChannels to stream file data directly between peers.
-* **End-to-End Encryption:** Implements AES-GCM and ECDH key exchange with SHA-256 session hashing.
-* **Low-Latency Signaling:** Optimized SDP/ICE negotiation using Socket.io and Node.js.
+```env
+VITE_SIGNALING_URL=http://localhost:8080
+```
 
-## Tech Stack
-* **Frontend:** React.js, Tailwind CSS
-* **Backend:** Node.js, Express.js, Socket.io
-* **Security & Protocols:** WebRTC, Web Crypto API
->>>>>>> e022f8e2ee7768db2e59e74a802e1a36ede30472
+---
+
+## 4. Start the Frontend
+
+```bash
+npm run dev
+```
+
+Vite will provide a local development URL, normally:
+
+```text
+http://localhost:5173
+```
+
+Open it in your browser.
+
+---
+
+# 📤 Sending a File
+
+1. Open the application.
+2. Select **Start a broadcast**.
+3. Select a file.
+4. Create a session.
+5. Share the generated link or QR code.
+6. Optionally enable session discovery.
+7. Wait for receivers to join.
+8. Monitor receiver progress from the sender dashboard.
+
+---
+
+# 📥 Receiving a File
+
+A receiver can join using:
+
+### Direct Link / QR Code
+
+Open the sender's generated session URL.
+
+### Discoverable Session
+
+Open:
+
+```text
+/browse
+```
+
+and select an active broadcast.
+
+Once the WebRTC connection is established, the encrypted file transfer begins directly between the browsers.
+
+---
+
+# 🧪 Testing
+
+The application has been tested against several important behaviors, including:
+
+* WebRTC peer connection establishment
+* RTCDataChannel transfer
+* Encrypted chunk transfer
+* AES-GCM encryption/decryption
+* ECDH shared-key derivation
+* DataChannel backpressure
+* Multiple simultaneous receivers
+* Signaling and room management
+* Session enumeration rate limiting
+* Connection-stall handling
+* ICE restart/recovery
+* Production frontend builds
+
+Real browser-based WebRTC testing has also been used to validate multi-megabyte transfers and byte-for-byte reconstruction.
+
+### Testing Limitations
+
+No test suite can cover every browser, NAT configuration, network topology, file size, and failure mode.
+
+Known areas requiring additional real-world testing include:
+
+* Restrictive or symmetric NAT environments
+* Multi-gigabyte transfers
+* Cross-device transfers
+* Cross-network transfers
+* Browser refresh during an active transfer
+* Very slow network conditions
+* TURN fallback scenarios
+
+---
+
+# ⚠️ Current Limitations
+
+### STUN-Only Connectivity
+
+VaultP2P currently uses STUN but does not configure a TURN relay.
+
+Some restrictive networks may therefore prevent peers from establishing a direct connection.
+
+For production-grade connectivity, a TURN service should be added as a fallback.
+
+---
+
+### In-Memory Signaling State
+
+Rooms and rate-limiter state are stored in process memory.
+
+Therefore:
+
+* Restarting the server removes active sessions.
+* Multiple backend instances cannot automatically share room state.
+* Horizontal scaling requires shared state.
+
+A production deployment could use Redis and a distributed Socket.IO architecture.
+
+---
+
+### Transfer Resume
+
+Refreshing or closing a browser during a transfer does not currently resume from the previous byte offset.
+
+A resumable protocol would require chunk indexes, acknowledgements, persisted receiver state, and restart-safe session negotiation.
+
+---
+
+### Receiver-Side Memory
+
+The receiver currently assembles decrypted chunks into a `Blob` before triggering the browser download.
+
+For extremely large files, streaming directly to disk would provide better memory efficiency.
+
+---
+
+# 🔒 Security Considerations
+
+VaultP2P is designed so that the signaling server does not handle the actual file contents.
+
+However, this project should not be considered a formally audited or production-hardened security product.
+
+Security depends on:
+
+* Browser Web Crypto implementation
+* WebRTC security guarantees
+* HTTPS in deployment
+* Secure signaling configuration
+* Correct session handling
+* Endpoint security
+
+For production deployment, additionally consider:
+
+* HTTPS everywhere
+* Strict CORS configuration
+* Authentication/authorization where required
+* TURN infrastructure
+* Distributed rate limiting
+* Dependency auditing
+* Content Security Policy
+* Security headers
+* Monitoring and logging
+* Formal security review
+
+---
+
+# 🧠 Engineering Highlights
+
+### Real-Time Networking
+
+Implementation of WebRTC peer negotiation, ICE candidates, STUN, DataChannels, and connection-state recovery.
+
+### Distributed State
+
+Independent state management for multiple simultaneously connected receivers.
+
+### Cryptography
+
+ECDH key agreement and AES-256-GCM authenticated encryption using browser-native cryptographic primitives.
+
+### Flow Control
+
+DataChannel `bufferedAmount` monitoring and backpressure handling to prevent uncontrolled buffering.
+
+### Fault Tolerance
+
+Connection-state monitoring, bounded recovery attempts, ICE restarts, timeout handling, and peer cleanup.
+
+### Abuse Prevention
+
+Rate limiting for connection flooding and session-ID enumeration.
+
+### Frontend Architecture
+
+React-based separation of UI, signaling, cryptographic operations, and WebRTC transport logic.
+
+---
+
+# 📌 Why VaultP2P?
+
+Traditional file-sharing architectures commonly look like:
+
+```text
+Sender
+  │
+  ▼
+Server
+  │
+  ├────► Receiver A
+  ├────► Receiver B
+  └────► Receiver C
+```
+
+The server receives and distributes the file.
+
+VaultP2P instead uses:
+
+```text
+                 Sender
+                /  |  \
+               /   |   \
+              ▼    ▼    ▼
+          Receiver A  Receiver B  Receiver C
+```
+
+The server coordinates the WebRTC connection, while the actual file transfer occurs directly between peers.
+
+This reduces server-side file handling and makes the architecture suitable for temporary direct file transfers.
+
+---
+
+# 🗺️ Future Improvements
+
+* [ ] TURN relay fallback
+* [ ] Resumable transfers
+* [ ] Streaming downloads directly to disk
+* [ ] Persistent/distributed room state
+* [ ] Redis-backed Socket.IO scaling
+* [ ] Stronger production CORS configuration
+* [ ] Automated end-to-end browser tests
+* [ ] Cross-network integration tests
+* [ ] Large-file stress testing
+* [ ] Transfer cancellation
+* [ ] File integrity verification
+* [ ] Transfer history
+* [ ] Optional authentication
+* [ ] Production observability and metrics
+
+---
+
+# 📄 License
+
+This project is currently intended as a learning and engineering project demonstrating secure browser-based peer-to-peer communication.
+
+Add an explicit open-source license if you intend to distribute the project under a specific license.
+
+---
+
+## Built with WebRTC, Web Crypto, React, Node.js, and Socket.IO.
+
+**VaultP2P — Direct transfer. Independent peers. Encrypted sessions.**
